@@ -1,0 +1,2 @@
+# Reports written by `npm run test:perf` (see _helpers/run.ts).
+results/
