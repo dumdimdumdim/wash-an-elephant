@@ -1,4 +1,5 @@
 import {
+  AdditiveBlending,
   AnimationMixer,
   Box3,
   BufferAttribute,
@@ -6,24 +7,26 @@ import {
   Color,
   BufferGeometry,
   CylinderGeometry,
-  DoubleSide,
   Float32BufferAttribute,
+  InstancedMesh,
   Mesh,
   MeshBasicMaterial,
   MeshStandardMaterial,
+  Object3D,
   SkinnedMesh,
   Plane,
   PlaneGeometry,
   Quaternion,
   Raycaster,
   RepeatWrapping,
+  SphereGeometry,
   Vector2,
   TorusGeometry,
   Vector3,
 } from 'three';
 import { MeshStandardNodeMaterial } from 'three/webgpu';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
-import { Fn, If, attribute, dot, float, instanceIndex, instancedArray, int, mix, positionLocal, sin, smoothstep, texture, uniform, uv, vec3, vec4 } from 'three/tsl';
+import { Fn, If, attribute, clamp, dFdx, dFdy, dot, float, instanceIndex, instancedArray, int, materialNormal, mix, mx_fractal_noise_float, normalLocal, fwidth, normalView, positionGeometry, positionLocal, positionView, smoothstep, texture, uniform, uv, vec3, vec4 } from 'three/tsl';
 import {
   FluidSystem,
   ParticleSystem,
@@ -47,6 +50,64 @@ const MESH_MAGIC = 0x4e554242;
 /** Height of the circling nozzle above the floor, and the speed of the stream leaving it. */
 const NOZZLE_HEIGHT = 0.75,
   POUR_SPEED = 1.6;
+
+/** Thickness of a fresh mud layer in metres. */
+const MUD_THICKNESS = 0.010;
+/** Side of the baked ground-shadow square in metres, and its resolution. */
+const GROUND_SIZE = 3.0,
+  GROUND_PX = 768;
+
+/**
+ * Bake a soft ground shadow from the elephant's actual skinned silhouette.
+ * `points` are world-space xyz triplets. Three layers are stacked: a broad vertical
+ * occlusion under the body, a softer cast shadow along the key light, and a tight
+ * contact shadow around whatever is near the floor. Overlapping translucent sprites
+ * saturate like a real density, so this needs no shadow-map pass.
+ */
+function bakeGroundShadow(points: ArrayLike<number>, groundY: number, light: Vector3): HTMLCanvasElement {
+  const sprite = document.createElement('canvas');
+  sprite.width = sprite.height = 64;
+  const sc = sprite.getContext('2d')!;
+  const g = sc.createRadialGradient(32, 32, 0, 32, 32, 32);
+  g.addColorStop(0, 'rgba(0,0,0,1)');
+  g.addColorStop(0.35, 'rgba(0,0,0,.6)');
+  g.addColorStop(0.7, 'rgba(0,0,0,.16)');
+  g.addColorStop(1, 'rgba(0,0,0,0)');
+  sc.fillStyle = g;
+  sc.fillRect(0, 0, 64, 64);
+
+  const layers = [
+    // Broad occlusion straight below the body.
+    { base: 0.05, spread: 0.22, maxY: Infinity, shift: 0, sprite: 0.05, strength: 0.34 },
+    // Cast shadow, displaced away from the key light and softer with height.
+    { base: 0.018, spread: 0.075, maxY: Infinity, shift: 0.6, sprite: 0.06, strength: 0.34 },
+    // Tight contact darkening around the feet and anything close to the floor.
+    { base: 0.02, spread: 0.12, maxY: 0.2, shift: 0, sprite: 0.1, strength: 0.5 },
+  ];
+  const out = document.createElement('canvas');
+  out.width = out.height = GROUND_PX;
+  const oc = out.getContext('2d')!;
+  const pxPerMetre = GROUND_PX / GROUND_SIZE;
+  const layer = document.createElement('canvas');
+  layer.width = layer.height = GROUND_PX;
+  const lc = layer.getContext('2d')!;
+  for (const l of layers) {
+    lc.clearRect(0, 0, GROUND_PX, GROUND_PX);
+    lc.globalAlpha = l.sprite;
+    for (let i = 0; i < points.length; i += 6) {
+      const h = Math.max(0, points[i + 1]! - groundY);
+      if (h > l.maxY) continue;
+      const sigma = l.base + l.spread * h;
+      const x = points[i]! - (light.x / light.y) * h * l.shift;
+      const z = points[i + 2]! - (light.z / light.y) * h * l.shift;
+      const r = sigma * pxPerMetre * 1.6;
+      lc.drawImage(sprite, (0.5 + x / GROUND_SIZE) * GROUND_PX - r, (0.5 + z / GROUND_SIZE) * GROUND_PX - r, r * 2, r * 2);
+    }
+    oc.globalAlpha = l.strength;
+    oc.drawImage(layer, 0, 0);
+  }
+  return out;
+}
 
 /** Decode the quantized Stanford bunny written by `npm run assets:honey`. */
 export async function loadBunny(): Promise<{ mesh: Mesh; sdf: SDFData; aim: Vector3 }> {
@@ -131,6 +192,7 @@ export async function buildHoney(ctx: BuildContext, values: Values): Promise<Exp
   elephant.position.set(-center.x * elephantScale, -originalBounds.min.y * elephantScale, -center.z * elephantScale);
   let tool: 'wash' | 'mud' = 'wash';
   const skinMeshes: SkinnedMesh[] = [];
+  elephant.updateMatrixWorld(true);
   elephant.traverse((object) => {
     if (!(object instanceof SkinnedMesh) || !(object.material instanceof MeshStandardMaterial) || object.material.name !== 'African_Elephant_Male_skin') return;
     object.geometry = object.geometry.clone();
@@ -140,20 +202,53 @@ export async function buildHoney(ctx: BuildContext, values: Values): Promise<Exp
     material.normalMap = sourceMaterial.normalMap;
     material.normalScale.copy(sourceMaterial.normalScale);
     material.roughness = 0.8;
-    const dirt = float(attribute('mudAmount', 'float') as Any); 
-    const wetness = float(attribute('wetAmount', 'float') as Any); 
+    const dirt = float(attribute('mudAmount', 'float') as Any);
+    const wetness = float(attribute('wetAmount', 'float') as Any);
     const base = sourceMaterial.map ? texture(sourceMaterial.map, uv()).rgb : vec3(0.45);
-    const cleanSkin = base;
-    const detail = sin(positionLocal.x.mul(41).add(sin(positionLocal.z.mul(23)))).mul(sin(positionLocal.y.mul(31).add(positionLocal.z.mul(13))));
-    const threshold = float(0.32).add(detail.mul(0.12));
-    const coverage = smoothstep(threshold.sub(0.035), threshold.add(0.035), dirt);
-    const muddyColor = mix(vec3(0.19, 0.105, 0.048), vec3(0.42, 0.27, 0.14), detail.mul(0.25).add(0.5));
-    // A narrow shaded lip suggests a raised layer at the wash boundary.
-    const edge = smoothstep(threshold.sub(0.11), threshold.sub(0.025), dirt)
-      .mul(float(1).sub(smoothstep(threshold.add(0.025), threshold.add(0.11), dirt)));
-    const raisedMud = mix(muddyColor, muddyColor.mul(0.45), edge.mul(0.7));
-    material.colorNode = vec4(mix(cleanSkin.mul(float(1).sub(wetness.mul(0.12))), raisedMud, coverage), 1);
-    material.roughnessNode = mix(float(0.78), float(0.28), wetness);
+
+    // Noise is sampled in bind-pose space, so the mud stays put while ears and trunk animate.
+    const patches: Any = mx_fractal_noise_float(positionGeometry.mul(2.6) as Any, 3, 2, 0.5);
+    const lumps: Any = mx_fractal_noise_float(positionGeometry.mul(9) as Any, 3, 2.1, 0.5);
+    const grain: Any = mx_fractal_noise_float(positionGeometry.mul(48) as Any, 2, 2.3, 0.5);
+    const threshold: Any = float(0.32).add(patches.mul(0.06)).add(lumps.mul(0.03));
+    // The edge width follows the screen-space rate of change, so the rim stays smooth at any zoom.
+    const edge: Any = float(0.016).max((fwidth(dirt) as Any).mul(0.8));
+    const coverage: Any = smoothstep(threshold.sub(edge), threshold.add(edge), dirt);
+
+    // Mud is a layer with volume: thin at the rim, thicker inside, slightly lumpy on top.
+    const bevel: Any = smoothstep(threshold, threshold.add(0.12), dirt);
+    const lumpy: Any = float(0.85).add(lumps.mul(0.15));
+    const layer: Any = coverage.mul(float(0.25).add(bevel.mul(0.75))).mul(lumpy);
+    const height: Any = layer.mul(MUD_THICKNESS); // metres
+
+    // Turn the layer height into a normal (Mikkelsen's surface-gradient bump, in metres), so
+    // the rim of a washed patch catches the light as a real lip.
+    const bumpNormal: Any = Fn(([h, n]: Any) => {
+      const dhx = dFdx(h), dhy = dFdy(h);
+      const sx = dFdx(positionView), sy = dFdy(positionView);
+      const r1 = sy.cross(n), r2 = n.cross(sx);
+      const det = sx.dot(r1);
+      const grad = det.sign().mul(dhx.mul(r1).add(dhy.mul(r2))).mul(1.0);
+      return det.abs().mul(n).sub(grad).normalize();
+    });
+    // Mud hides the fine skin wrinkles, so relax toward the smooth surface normal first.
+    const skinNormal: Any = (mix(materialNormal as Any, normalView as Any, coverage.mul(0.65)) as Any).normalize();
+    material.normalNode = bumpNormal(height, skinNormal);
+
+    // Mud is darker and glossier where it is thick, lighter and drier toward the rim.
+    const mudTone: Any = clamp(lumps.mul(0.45).add(grain.mul(0.12)).add(0.42), 0, 1);
+    const mud: Any = mix(vec3(0.07, 0.038, 0.017), vec3(0.23, 0.14, 0.07), mudTone).mul(float(1.14).sub(layer.mul(0.32)));
+    // Contact shade on the bare skin just outside the rim, where the layer blocks ambient light.
+    const rimShade: Any = smoothstep(threshold.sub(0.16), threshold.sub(0.01), dirt).mul(float(1).sub(coverage));
+    const skin: Any = base.mul(float(1).sub(wetness.mul(0.12))).mul(float(1).sub(rimShade.mul(0.32)));
+    material.colorNode = vec4(mix(skin, mud, coverage) as Any, 1);
+    const skinRough: Any = mix(float(0.78), float(0.28), wetness);
+    material.roughnessNode = mix(skinRough, float(0.46).add(grain.mul(0.08)), coverage);
+
+    // A small push along the normal gives the layer a real silhouette where you wash its edge.
+    const worldScale = object.getWorldScale(new Vector3()).x || 1;
+    const pushed: Any = smoothstep(0.3, 0.52, dirt).mul(float(0.85).add(lumps.mul(0.15)));
+    material.positionNode = (positionLocal as Any).add((normalLocal as Any).normalize().mul(pushed.mul(MUD_THICKNESS / worldScale)));
     object.material = material as unknown as MeshStandardMaterial;
     const count = object.geometry.attributes.position!.count;
     object.geometry.setAttribute('mudAmount', new BufferAttribute(new Float32Array(count), 1));
@@ -266,138 +361,258 @@ export async function buildHoney(ctx: BuildContext, values: Values): Promise<Exp
     }
   }
   const bunny = { mesh: elephant, aim: new Vector3(0, 0.3, 0) };
-  // Soft, transparent shadow cards cost no extra shadow-map render pass.
-  const shadowCanvas = document.createElement('canvas');
-  shadowCanvas.width = shadowCanvas.height = 128;
-  const shadowContext = shadowCanvas.getContext('2d')!;
-  const gradient = shadowContext.createRadialGradient(64, 64, 0, 64, 64, 64);
-  gradient.addColorStop(0, 'rgba(0,0,0,.72)');
-  gradient.addColorStop(.42, 'rgba(0,0,0,.36)');
-  gradient.addColorStop(1, 'rgba(0,0,0,0)');
-  shadowContext.fillStyle = gradient;
-  shadowContext.fillRect(0, 0, 128, 128);
-  const shadowTexture = new CanvasTexture(shadowCanvas);
-  const shadowGeometry = new PlaneGeometry(1, 1);
-  const makeShadow = (x: number, z: number, width: number, depth: number, opacity: number) => {
-    const shadow = new Mesh(shadowGeometry, new MeshBasicMaterial({ map: shadowTexture, transparent: true, opacity, depthWrite: false }));
-    shadow.rotation.x = -Math.PI / 2;
-    shadow.position.set(x, .002, z);
-    shadow.scale.set(width, depth, 1);
-    shadow.renderOrder = 1;
-    return shadow;
-  };
-  const shadows = [makeShadow(0, 0, .8, 1.3, .34),
-    makeShadow(-.15, -.38, .22, .22, .65), makeShadow(.15, -.38, .22, .22, .65),
-    makeShadow(-.15, .17, .22, .22, .65), makeShadow(.15, .17, .22, .22, .65)];
-  elephant.updateMatrixWorld(true);
-  const footBones = ['DEF-pad_fore.L_60', 'DEF-pad_fore.R_69', 'DEF-pad_hind.L_82', 'DEF-pad_hind.R_90']
-    .map(name => elephant.getObjectByName(name));
-  // Locate each sole from the actual deformed skin close to its corresponding foot bone.
+  // The game has no floor mesh. Give the elephant a soft pool of light to stand in and a shadow
+  // baked from its real silhouette (cheaper than another shadow-map pass, and it matches the pose).
+  const ground: Mesh[] = [];
+  const groundTextures: CanvasTexture[] = [];
+  const groundGeometry = new PlaneGeometry(1, 1);
   if (gameMode) {
+    elephant.updateMatrixWorld(true);
     bakeHitProxies();
-    const samples: Vector3[] = [];
-    let ground = Infinity;
+    const world: number[] = [];
+    let floorY = Infinity;
     for (const proxy of hitProxies) {
       const positions = proxy.geometry.getAttribute('position');
       for (let i = 0; i < positions.count; i++) {
         brushPosition.fromBufferAttribute(positions, i).applyMatrix4(proxy.matrixWorld);
-        ground = Math.min(ground, brushPosition.y);
-        samples.push(brushPosition.clone());
+        world.push(brushPosition.x, brushPosition.y, brushPosition.z);
+        floorY = Math.min(floorY, brushPosition.y);
       }
     }
-    footBones.forEach((bone, i) => {
-      if (!bone) return;
-      const foot = bone.getWorldPosition(new Vector3());
-      let x = 0, z = 0, count = 0;
-      for (const point of samples) {
-        if (point.y > ground + .08 || Math.hypot(point.x - foot.x, point.z - foot.z) > .14) continue;
-        x += point.x; z += point.z; count++;
-      }
-      shadows[i + 1]!.position.set(count ? x / count : foot.x, ground + .002, count ? z / count : foot.z);
+    const poolCanvas = document.createElement('canvas');
+    poolCanvas.width = poolCanvas.height = 256;
+    const poolContext = poolCanvas.getContext('2d')!;
+    const pool = poolContext.createRadialGradient(128, 128, 0, 128, 128, 128);
+    pool.addColorStop(0, 'rgba(255,255,255,.95)');
+    pool.addColorStop(0.5, 'rgba(255,255,255,.5)');
+    pool.addColorStop(1, 'rgba(255,255,255,0)');
+    poolContext.fillStyle = pool;
+    poolContext.fillRect(0, 0, 256, 256);
+    // Same direction as the key light in world.ts.
+    const keyDirection = new Vector3(1.5, 4, 2).normalize();
+    groundTextures.push(new CanvasTexture(poolCanvas), new CanvasTexture(bakeGroundShadow(world, floorY, keyDirection)));
+    const poolMesh = new Mesh(groundGeometry, new MeshBasicMaterial({ map: groundTextures[0]!, color: 0x454a4d, transparent: true, depthWrite: false }));
+    poolMesh.scale.set(4.6, 4.6, 1);
+    const shadowMesh = new Mesh(groundGeometry, new MeshBasicMaterial({ map: groundTextures[1]!, color: 0x000000, transparent: true, depthWrite: false }));
+    shadowMesh.scale.set(GROUND_SIZE, GROUND_SIZE, 1);
+    [poolMesh, shadowMesh].forEach((mesh, i) => {
+      mesh.rotation.x = -Math.PI / 2;
+      mesh.position.y = floorY - 0.003 + i * 0.0015;
+      mesh.renderOrder = i + 1;
+      ground.push(mesh);
     });
-    shadows[0]!.position.y = ground + .001;
   }
 
-  // A lightweight three-dimensional sheet falls onto a sampled elephant surface.
-  const sheetColumns = 24, sheetRows = 16;
-  const sheetGeometry = new PlaneGeometry(1, 1, sheetColumns, sheetRows);
-  sheetGeometry.rotateX(-Math.PI / 2);
-  const sheetMaterial = new MeshStandardMaterial({ color: 0x65442c, roughness: 1, side: DoubleSide, transparent: true, depthWrite: false });
-  const sheetMesh = new Mesh(sheetGeometry, sheetMaterial);
-  sheetMesh.visible = false;
-  sheetMesh.frustumCulled = false;
-  const sheetPositions = sheetGeometry.getAttribute('position');
-  const sheetSurface = new Float32Array(sheetPositions.count);
-  let sheetAge = -1, sheetStartY = 0, sheetTop = 0, depositElapsed = 0;
+  // "Add mud": clumps of mud fall from above, land on the real surface, splat and stain the skin
+  // around the impact (running a little way down), and whatever is still bare then fills in from
+  // the top down as the mud slides over it.
+  const MUD_CLUMPS = 220, MUD_FLECKS = 420, MUD_CELL = 0.016, MUD_GRAVITY = 7;
+  const mudBits = new InstancedMesh(new SphereGeometry(1, 10, 8), new MeshStandardMaterial({ color: 0x4a2c16, roughness: 0.4 }), MUD_CLUMPS + MUD_FLECKS);
+  mudBits.frustumCulled = false;
+  mudBits.visible = false;
+  const mudDummy = new Object3D();
+  const mudColor = new Color();
+  // Per-instance brightness around the material colour, so the clumps are not all identical.
+  for (let i = 0; i < MUD_CLUMPS + MUD_FLECKS; i++) mudBits.setColorAt(i, mudColor.setScalar(0.7 + Math.random() * 0.55));
+  type Clump = { x: number; y: number; z: number; vy: number; size: number; delay: number; landY: number; run: number; state: 0 | 1 | 2 | 3; t: number };
+  type Fleck = { x: number; y: number; z: number; vx: number; vy: number; vz: number; size: number; life: number; age: number };
+  type Landing = { x: number; y: number; z: number; r: number; run: number };
+  const mud = {
+    active: false,
+    time: 0,
+    clumps: [] as Clump[],
+    flecks: Array.from({ length: MUD_FLECKS }, (): Fleck => ({ x: 0, y: 0, z: 0, vx: 0, vy: 0, vz: 0, size: 0, life: 0, age: 1 })),
+    fleckNext: 0,
+    landings: [] as Landing[],
+    points: [] as { mesh: SkinnedMesh; xyz: Float32Array; fillAt: Float32Array }[],
+    grid: new Float32Array(0),
+    cols: 0,
+    rows: 0,
+    minX: 0,
+    minZ: 0,
+    floorY: 0,
+  };
+  const smooth = (a: number, b: number, x: number) => {
+    const t = Math.min(1, Math.max(0, (x - a) / (b - a)));
+    return t * t * (3 - 2 * t);
+  };
+  // Highest skin point in each ground cell, so a clump lands on the elephant rather than the floor.
+  const surfaceAt = (x: number, z: number) => {
+    const cx = Math.floor((x - mud.minX) / MUD_CELL), cz = Math.floor((z - mud.minZ) / MUD_CELL);
+    return cx < 0 || cz < 0 || cx >= mud.cols || cz >= mud.rows ? mud.floorY : mud.grid[cz * mud.cols + cx]!;
+  };
   const mudRain = () => {
+    if (mud.active) return;
     if (pouring) stopPouring();
     bakeHitProxies();
-    const points: Vector3[] = [];
     const bounds = new Box3();
-    for (const proxy of hitProxies) {
+    mud.points = hitProxies.map((proxy) => {
       const positions = proxy.geometry.getAttribute('position');
+      const xyz = new Float32Array(positions.count * 3);
       for (let i = 0; i < positions.count; i++) {
         brushPosition.fromBufferAttribute(positions, i).applyMatrix4(proxy.matrixWorld);
-        points.push(brushPosition.clone());
+        xyz.set([brushPosition.x, brushPosition.y, brushPosition.z], i * 3);
         bounds.expandByPoint(brushPosition);
       }
+      return { mesh: proxy.userData.skin as SkinnedMesh, xyz, fillAt: new Float32Array(positions.count) };
+    });
+    const floorY = bounds.min.y, top = bounds.max.y, span = Math.max(top - floorY, 1e-3);
+    mud.floorY = floorY;
+    mud.minX = bounds.min.x - 0.06;
+    mud.minZ = bounds.min.z - 0.06;
+    mud.cols = Math.ceil((bounds.max.x + 0.06 - mud.minX) / MUD_CELL) + 1;
+    mud.rows = Math.ceil((bounds.max.z + 0.06 - mud.minZ) / MUD_CELL) + 1;
+    const raw = new Float32Array(mud.cols * mud.rows).fill(floorY);
+    for (const { xyz } of mud.points) {
+      for (let i = 0; i < xyz.length; i += 3) {
+        const cell = Math.floor((xyz[i + 2]! - mud.minZ) / MUD_CELL) * mud.cols + Math.floor((xyz[i]! - mud.minX) / MUD_CELL);
+        if (xyz[i + 1]! > raw[cell]!) raw[cell] = xyz[i + 1]!;
+      }
     }
-    const minX = bounds.min.x - .04, maxX = bounds.max.x + .04;
-    const minZ = bounds.min.z - .04, maxZ = bounds.max.z + .04;
-    sheetTop = bounds.max.y;
-    sheetStartY = sheetTop + .62;
-    sheetSurface.fill(.008);
-    for (const point of points) {
-      const cx = Math.round((point.x - minX) / (maxX - minX) * sheetColumns);
-      const cz = Math.round((point.z - minZ) / (maxZ - minZ) * sheetRows);
+    // One cell of dilation so clumps that clip an edge still land on it.
+    mud.grid = new Float32Array(raw.length);
+    for (let z = 0; z < mud.rows; z++) for (let x = 0; x < mud.cols; x++) {
+      let best = floorY;
       for (let dz = -1; dz <= 1; dz++) for (let dx = -1; dx <= 1; dx++) {
-        const x = cx + dx, z = cz + dz;
-        if (x < 0 || x > sheetColumns || z < 0 || z > sheetRows) continue;
-        const index = z * (sheetColumns + 1) + x;
-        sheetSurface[index] = Math.max(sheetSurface[index]!, point.y + .008);
+        const nx = x + dx, nz = z + dz;
+        if (nx >= 0 && nz >= 0 && nx < mud.cols && nz < mud.rows) best = Math.max(best, raw[nz * mud.cols + nx]!);
       }
+      mud.grid[z * mud.cols + x] = best;
     }
-    for (let z = 0; z <= sheetRows; z++) for (let x = 0; x <= sheetColumns; x++) {
-      const i = z * (sheetColumns + 1) + x;
-      sheetPositions.setXYZ(i, minX + (maxX - minX) * x / sheetColumns, sheetStartY, minZ + (maxZ - minZ) * z / sheetRows);
-    }
-    sheetPositions.needsUpdate = true;
-    sheetMaterial.opacity = 1;
-    sheetMesh.visible = true;
-    sheetAge = 0;
-    depositElapsed = 0;
+    // Bare skin fills in later, top first, with some scatter so there is no visible front.
+    for (const { xyz, fillAt } of mud.points)
+      for (let i = 0; i < fillAt.length; i++)
+        fillAt[i] = 1 + (1 - (xyz[i * 3 + 1]! - floorY) / span) * 0.5 + Math.random() * 0.45;
+    mud.clumps = Array.from({ length: MUD_CLUMPS }, (_, k): Clump => {
+      let x = 0, z = 0;
+      for (let attempt = 0; attempt < 14; attempt++) {
+        x = bounds.min.x + Math.random() * (bounds.max.x - bounds.min.x);
+        z = bounds.min.z + Math.random() * (bounds.max.z - bounds.min.z);
+        // A few clumps are allowed to miss and splash on the floor.
+        if (surfaceAt(x, z) > floorY + 0.03 || (attempt === 0 && Math.random() < 0.1)) break;
+      }
+      const size = k < 10 ? 0.028 + Math.random() * 0.012 : 0.008 + Math.random() ** 2 * 0.02;
+      return { x, z, y: top + 0.5 + Math.random() * 0.55, vy: -0.4 - Math.random() * 0.5, size, delay: Math.random() ** 0.9 * 1.05, landY: surfaceAt(x, z), run: 0.1 + Math.random() * 0.22, state: 0, t: 0 };
+    });
+    for (const fleck of mud.flecks) fleck.age = fleck.life = 1;
+    mud.landings.length = 0;
+    mud.time = 0;
+    mud.active = true;
+    mudBits.visible = true;
   };
-  function updateMudSheet(dt: number) {
-    if (sheetAge < 0) return;
-    sheetAge += dt;
-    const fallingY = sheetStartY - 1.9 * sheetAge * sheetAge;
-    for (let i = 0; i < sheetPositions.count; i++) {
-      sheetPositions.setY(i, Math.max(sheetSurface[i]!, fallingY));
+  function landClump(c: Clump) {
+    c.state = 2;
+    c.t = 0;
+    c.y = c.landY;
+    mud.landings.push({ x: c.x, y: c.landY, z: c.z, r: 0.04 + c.size * 1.6, run: c.run });
+    for (let n = 3 + Math.round(c.size * 140); n > 0; n--) {
+      const fleck = mud.flecks[mud.fleckNext]!;
+      mud.fleckNext = (mud.fleckNext + 1) % MUD_FLECKS;
+      const angle = Math.random() * Math.PI * 2, speed = 0.25 + Math.random() * 0.55;
+      Object.assign(fleck, { x: c.x, y: c.landY + 0.004, z: c.z, vx: Math.cos(angle) * speed, vy: 0.5 + Math.random() * 1.1, vz: Math.sin(angle) * speed, size: 0.004 + Math.random() * 0.007, life: 0.3 + Math.random() * 0.35, age: 0 });
     }
-    sheetPositions.needsUpdate = true;
-    sheetGeometry.computeVertexNormals();
-    depositElapsed += dt;
-    if (sheetAge > .48 && depositElapsed > .09) {
-      depositElapsed = 0;
-      const level = sheetTop - Math.max(0, sheetAge - .48) * 1.35;
-      for (const proxy of hitProxies) {
-        const mesh = proxy.userData.skin as SkinnedMesh;
-        const positions = proxy.geometry.getAttribute('position');
-        const dirt = mesh.geometry.getAttribute('mudAmount');
-        const wetness = mesh.geometry.getAttribute('wetAmount');
-        for (let i = 0; i < positions.count; i++) {
-          brushPosition.fromBufferAttribute(positions, i).applyMatrix4(proxy.matrixWorld);
-          if (brushPosition.y < level) continue;
-          if (dirt.getX(i) < .32) cleanVertices--;
-          dirt.setX(i, .95);
-          wetness.setX(i, 0);
+  }
+  // Stain the skin around each impact, and a short strip below it where the mud runs down.
+  function paintLandings() {
+    if (!mud.landings.length) return;
+    const batch = mud.landings.splice(0, 30);
+    for (const { mesh, xyz } of mud.points) {
+      const dirt = mesh.geometry.getAttribute('mudAmount'), wetness = mesh.geometry.getAttribute('wetAmount');
+      let changed = false;
+      for (let i = 0; i < dirt.count; i++) {
+        const px = xyz[i * 3]!, py = xyz[i * 3 + 1]!, pz = xyz[i * 3 + 2]!;
+        let value = 0;
+        for (const hit of batch) {
+          const reach = hit.r * 1.15;
+          const dx = px - hit.x;
+          if (dx > reach || dx < -reach) continue;
+          const dz = pz - hit.z;
+          if (dz > reach || dz < -reach) continue;
+          if (py - hit.y > hit.r * 0.35) continue;
+          const below = hit.y - py;
+          if (below > hit.run) continue;
+          const radial = 1 - smooth(hit.r * 0.55, reach, Math.hypot(dx, dz));
+          value = Math.max(value, 1.15 * radial * (1 - smooth(hit.run * 0.6, hit.run, below)));
         }
-        dirt.needsUpdate = true; wetness.needsUpdate = true;
+        value = Math.min(value, 1.05);
+        const old = dirt.getX(i);
+        if (value > old) {
+          if (old < 0.32 && value >= 0.32) cleanVertices--;
+          dirt.setX(i, value);
+          wetness.setX(i, 0);
+          changed = true;
+        }
       }
-      reportCleanliness();
+      if (changed) { dirt.needsUpdate = true; wetness.needsUpdate = true; }
     }
-    if (sheetAge > 1.15) sheetMaterial.opacity = Math.max(0, 1 - (sheetAge - 1.15) / .55);
-    if (sheetAge > 1.7) { sheetMesh.visible = false; sheetAge = -1; }
+    reportCleanliness();
+  }
+  function fillBare(now: number) {
+    for (const { mesh, fillAt } of mud.points) {
+      const dirt = mesh.geometry.getAttribute('mudAmount'), wetness = mesh.geometry.getAttribute('wetAmount');
+      let changed = false;
+      for (let i = 0; i < dirt.count; i++) {
+        if (now < fillAt[i]! || dirt.getX(i) >= 0.72) continue;
+        if (dirt.getX(i) < 0.32) cleanVertices--;
+        dirt.setX(i, 0.76 + ((i * 2654435761) % 1000) / 1000 * 0.26);
+        wetness.setX(i, 0);
+        changed = true;
+      }
+      if (changed) { dirt.needsUpdate = true; wetness.needsUpdate = true; }
+    }
+  }
+  function updateMud(dt: number) {
+    if (!mud.active) return;
+    mud.time += dt;
+    let live = false;
+    mud.clumps.forEach((c, k) => {
+      if (c.state === 0 && mud.time >= c.delay) c.state = 1;
+      if (c.state === 1) {
+        c.vy -= MUD_GRAVITY * dt;
+        c.y += c.vy * dt;
+        if (c.y - c.size * 0.6 <= c.landY) landClump(c);
+      } else if (c.state === 2) {
+        c.t += dt;
+        if (c.t >= 0.26) c.state = 3;
+      }
+      if (c.state < 3) live = true;
+      if (c.state === 1) {
+        mudDummy.position.set(c.x, c.y, c.z);
+        mudDummy.scale.set(c.size * 0.85, c.size * 1.3, c.size * 0.85);
+      } else if (c.state === 2) {
+        // Squash and spread over the surface while the stain takes over.
+        // Squash against the skin and sink into it while the stain takes over.
+        const k2 = c.t / 0.26, fade = 1 - k2 * k2;
+        const flat = c.size * (0.85 - 0.45 * k2) * fade, wide = c.size * (1.1 + 0.7 * k2) * fade;
+        mudDummy.position.set(c.x, c.landY + flat * 0.4 - c.size * 0.3 * k2, c.z);
+        mudDummy.scale.set(wide, flat, wide);
+      } else mudDummy.scale.setScalar(0);
+      mudDummy.updateMatrix();
+      mudBits.setMatrixAt(k, mudDummy.matrix);
+    });
+    mud.flecks.forEach((f, j) => {
+      f.age += dt;
+      if (f.age < f.life) {
+        live = true;
+        f.vy -= MUD_GRAVITY * dt;
+        f.x += f.vx * dt; f.y += f.vy * dt; f.z += f.vz * dt;
+        if (f.age > 0.05 && f.y < surfaceAt(f.x, f.z)) f.age = f.life;
+      }
+      mudDummy.position.set(f.x, f.y, f.z);
+      mudDummy.scale.setScalar(f.age < f.life ? f.size * (1 - 0.6 * f.age / f.life) : 0);
+      mudDummy.updateMatrix();
+      mudBits.setMatrixAt(MUD_CLUMPS + j, mudDummy.matrix);
+    });
+    mudBits.instanceMatrix.needsUpdate = true;
+    paintLandings();
+    if (mud.time > 1) fillBare(mud.time);
+    if (!live && mud.time > 1.9) {
+      fillBare(Infinity);
+      reportCleanliness();
+      mud.active = false;
+      mudBits.visible = false;
+      window.dispatchEvent(new Event('elephant-mud-done'));
+    }
   }
   window.addEventListener('elephant-mud-rain', mudRain);
   const substeps = gameMode ? 2 : scaledSubsteps(3, ctx.particles),
@@ -419,29 +634,54 @@ export async function buildHoney(ctx: BuildContext, values: Values): Promise<Exp
   lip.position.y = -0.07;
   nozzle.add(lip);
   nozzle.visible = false;
+  // The jet is a glossy tube that reflects the room environment, with a thin bright core inside it.
+  // Streaks scroll along it; its radius ripples and widens toward the impact.
   const streamCanvas = document.createElement('canvas');
   streamCanvas.width = 64; streamCanvas.height = 256;
   const streamContext = streamCanvas.getContext('2d')!;
-  streamContext.fillStyle = 'rgba(175, 210, 219, 0.24)';
+  streamContext.fillStyle = 'rgba(255,255,255,.62)';
   streamContext.fillRect(0, 0, 64, 256);
-  for (let i = 0; i < 170; i++) {
-    const x = Math.random() * 64, y = Math.random() * 256;
-    streamContext.fillStyle = i % 2 ? 'rgba(255,255,255,.48)' : 'rgba(90,157,172,.16)';
+  for (let i = 0; i < 150; i++) {
+    const x = Math.random() * 64, y = Math.random() * 256, length = 3 + Math.random() * 12;
+    streamContext.fillStyle = i % 3 ? 'rgba(255,255,255,.4)' : 'rgba(110,180,198,.22)';
     streamContext.beginPath();
-    streamContext.ellipse(x, y, 0.5 + Math.random(), 2 + Math.random() * 12, 0, 0, Math.PI * 2);
+    streamContext.ellipse(x, y, 0.5 + Math.random() * 1.6, length, 0, 0, Math.PI * 2);
+    streamContext.fill();
+  }
+  // Thin the water in places so the jet reads as moving, broken-up water rather than a solid rod.
+  streamContext.globalCompositeOperation = 'destination-out';
+  for (let i = 0; i < 40; i++) {
+    streamContext.fillStyle = 'rgba(0,0,0,.35)';
+    streamContext.beginPath();
+    streamContext.ellipse(Math.random() * 64, Math.random() * 256, 1 + Math.random() * 3, 6 + Math.random() * 26, 0, 0, Math.PI * 2);
     streamContext.fill();
   }
   const streamTexture = new CanvasTexture(streamCanvas);
   streamTexture.wrapS = streamTexture.wrapT = RepeatWrapping;
-  const streamMesh = new Mesh(new CylinderGeometry(0.006, 0.009, 1, 10, 24, true), new MeshBasicMaterial({ map: streamTexture, color: 0xe2f1f3, transparent: true, opacity: 0.8, depthWrite: false }));
+  streamTexture.repeat.set(1, 7);
+  const streamMesh = new Mesh(
+    new CylinderGeometry(0.0085, 0.0036, 1, 24, 24, true),
+    new MeshStandardMaterial({ map: streamTexture, color: 0xcfeaf0, emissive: 0x2c5a66, emissiveIntensity: 0.45, roughness: 0.16, metalness: 0, transparent: true, opacity: 0.7, depthWrite: false }),
+  );
   streamMesh.visible = false;
-  const streamStart = new Vector3(), streamEnd = new Vector3(), streamAxis = new Vector3();
+  const streamCore = new Mesh(
+    new CylinderGeometry(0.0032, 0.0015, 1, 8, 24, true),
+    new MeshBasicMaterial({ color: 0xf4fcff, transparent: true, opacity: 0.3, blending: AdditiveBlending, depthWrite: false }),
+  );
+  streamCore.frustumCulled = false;
+  // Draw the water after the transparent ground planes, or the baked shadow lands on top of it.
+  streamMesh.renderOrder = streamCore.renderOrder = 10;
+  streamMesh.frustumCulled = false;
+  streamMesh.add(streamCore);
+  const streamParts = [streamMesh, streamCore].map((mesh) => {
+    const position = mesh.geometry.getAttribute('position');
+    return { position, rest: new Float32Array(position.array) };
+  });
+  const streamStart = new Vector3(), streamEnd = new Vector3();
   const jetDirectionAt = new Vector3(), jetOffset = new Vector3();
   const streamRight = new Vector3(), streamUp = new Vector3();
   const jetHistory: { time: number; origin: Vector3; direction: Vector3; distance: number; hit: {mesh: SkinnedMesh; point: Vector3} | undefined }[] = [];
   const jetSpeed = 6;
-  const streamPosition = streamMesh.geometry.getAttribute('position');
-  const streamRest = new Float32Array(streamPosition.array);
 
   const visual = liquidVisual(ctx, fluid, {
     bounds: gameMode ? new Box3(new Vector3(-1.8, 0.015, -1.8), new Vector3(1.8, 1.5, 1.8)) : new Box3(new Vector3(-0.83, -0.02, -0.58), new Vector3(0.83, 1.15, 0.58)),
@@ -562,20 +802,20 @@ export async function buildHoney(ctx: BuildContext, values: Values): Promise<Exp
   return {
     particles,
     loop,
-    objects: gameMode ? [...shadows, bunny.mesh, streamMesh, sheetMesh] : [basin(1.6, 1.1), bunny.mesh, nozzle, visual.surface.mesh, visual.dots],
+    objects: gameMode ? [...ground, bunny.mesh, streamMesh, mudBits] : [basin(1.6, 1.1), bunny.mesh, nozzle, visual.surface.mesh, visual.dots],
     particleCount: count,
     substeps,
     iterations,
     async update(dt, time) {
 
       if (!pouring) {
-        if (sheetAge < 0) mixer.update(gameMode ? dt * 0.6 : dt);
+        if (!mud.active) mixer.update(gameMode ? dt * 0.6 : dt);
         if (jaw && jawRest) jaw.quaternion.copy(jawRest);
         elephant.updateMatrixWorld(true);
-        updateMudSheet(dt);
+        updateMud(dt);
         return;
       }
-      updateMudSheet(dt);
+      updateMud(dt);
       if (gameMode && tool === 'wash') {
         const cameraForward = new Vector3();
         ctx.camera.getWorldDirection(cameraForward);
@@ -598,19 +838,25 @@ export async function buildHoney(ctx: BuildContext, values: Values): Promise<Exp
         streamMesh.position.set(0, 0, 0);
         streamMesh.quaternion.identity();
         streamMesh.scale.set(1, 1, 1);
-        for (let i = 0; i < streamPosition.count; i++) {
-          const along = streamRest[i * 3 + 1]! + .5;
-          const sample = sampleAt(flightTime * along);
-          jetDirectionAt.copy(sample.direction);
-          streamRight.crossVectors(jetDirectionAt, cameraUp).normalize();
-          streamUp.crossVectors(streamRight, jetDirectionAt).normalize();
-          jetOffset.copy(sample.origin).addScaledVector(jetDirectionAt, sample.distance * along)
-            .addScaledVector(streamRight, streamRest[i * 3]!)
-            .addScaledVector(streamUp, streamRest[i * 3 + 2]!);
-          streamPosition.setXYZ(i, jetOffset.x, jetOffset.y, jetOffset.z);
+        // The jet is aimed slightly high and falls onto the target, so it arcs a little.
+        const arc = 9.8 * flightTime * flightTime / 8 * 4;
+        for (const { position, rest } of streamParts) {
+          for (let i = 0; i < position.count; i++) {
+            const along = rest[i * 3 + 1]! + .5;
+            const sample = sampleAt(flightTime * along);
+            jetDirectionAt.copy(sample.direction);
+            streamRight.crossVectors(jetDirectionAt, cameraUp).normalize();
+            streamUp.crossVectors(streamRight, jetDirectionAt).normalize();
+            const ripple = 1 + 0.1 * Math.sin(along * 52 - time * 44) + Math.max(0, along - 0.8) * 1.6;
+            jetOffset.copy(sample.origin).addScaledVector(jetDirectionAt, sample.distance * along)
+              .addScaledVector(streamRight, rest[i * 3]! * ripple)
+              .addScaledVector(streamUp, rest[i * 3 + 2]! * ripple);
+            jetOffset.y += arc * along * (1 - along);
+            position.setXYZ(i, jetOffset.x, jetOffset.y, jetOffset.z);
+          }
+          position.needsUpdate = true;
         }
-        streamPosition.needsUpdate = true;
-        streamTexture.offset.y = -time * 2;
+        streamTexture.offset.y = -time * 3.2;
         if (paintHit) {
           const screen = paintHit.point.clone().project(ctx.camera);
           const rect = ctx.renderer.domElement.getBoundingClientRect();
@@ -684,13 +930,16 @@ export async function buildHoney(ctx: BuildContext, values: Values): Promise<Exp
       window.removeEventListener('elephant-reset', reset);
       window.removeEventListener('elephant-mud-rain', mudRain);
       for (const proxy of hitProxies) proxy.geometry.dispose();
-      sheetGeometry.dispose();
-      sheetMaterial.dispose();
-      shadowTexture.dispose();
-      shadowGeometry.dispose();
-      for (const shadow of shadows) shadow.material.dispose();
+      mudBits.geometry.dispose();
+      (mudBits.material as MeshStandardMaterial).dispose();
+      mudBits.dispose();
+      groundGeometry.dispose();
+      for (const texture of groundTextures) texture.dispose();
+      for (const mesh of ground) (mesh.material as MeshBasicMaterial).dispose();
       streamMesh.geometry.dispose();
       streamMesh.material.dispose();
+      streamCore.geometry.dispose();
+      streamCore.material.dispose();
       streamTexture.dispose();
       visual.surface.dispose();
       bunnyCollider.dispose();
