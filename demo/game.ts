@@ -5,8 +5,7 @@ const preset = presets.find((item) => item.id === 'viscous-pour')!;
 const gamePreset = { ...preset, camera: [1.65, 0.9, 0.05] as const, target: [0, 0.35, 0] as const };
 const error = document.querySelector<HTMLElement>('#error')!;
 const addMud = document.querySelector<HTMLButtonElement>('#add-mud')!;
-const start = document.querySelector<HTMLButtonElement>('#start')!;
-const loading = document.querySelector<HTMLElement>('#loading')!;
+const loading = document.querySelector<HTMLElement>('#loading-screen')!;
 const loadError = document.querySelector<HTMLElement>('#load-error')!;
 const infoDialog = document.querySelector<HTMLDialogElement>('#info-dialog')!;
 const world = new World(gamePreset, () => {}, () => {}, (reason) => {
@@ -19,15 +18,13 @@ try {
   await world.init(document.querySelector<HTMLElement>('#stage')!, defaults(gamePreset), 2500);
   world.start();
   addMud.disabled = false;
-  start.disabled = false;
-  loading.hidden = true;
+  loading.classList.add('hidden');
 } catch (reason) {
   error.textContent = `Could not start the water. A browser with WebGPU is required: ${String(reason)}`;
-  loading.hidden = true;
+  loading.removeAttribute('role');
   loadError.hidden = false;
   loadError.textContent = 'Could not load the game. A browser with WebGPU is required.';
 }
-start.addEventListener('click', () => document.querySelector('#intro')!.classList.add('hidden'));
 document.querySelector('#info')!.addEventListener('click', () => infoDialog.showModal());
 document.querySelector('#close-info')!.addEventListener('click', () => infoDialog.close());
 infoDialog.addEventListener('click', (event) => { if (event.target === infoDialog) infoDialog.close(); });

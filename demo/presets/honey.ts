@@ -7,7 +7,6 @@ import {
   Color,
   BufferGeometry,
   CylinderGeometry,
-  Float32BufferAttribute,
   InstancedMesh,
   Mesh,
   MeshBasicMaterial,
@@ -34,8 +33,6 @@ import {
   SDFCollider,
   SimLoop,
   ViscositySolver,
-  decodeSdfBinary,
-  type SDFData,
 } from '../../src/index.js';
 import { basin, material } from '../runtime/stage.js';
 import type { BuildContext, Experiment, Values } from '../types.js';
@@ -45,8 +42,6 @@ import { scaledSubsteps, tank } from './shared.js';
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
 
-export const BUNNY_YAW = 2.16;
-const MESH_MAGIC = 0x4e554242;
 /** Height of the circling nozzle above the floor, and the speed of the stream leaving it. */
 const NOZZLE_HEIGHT = 0.75,
   POUR_SPEED = 1.6;
@@ -107,52 +102,6 @@ function bakeGroundShadow(points: ArrayLike<number>, groundY: number, light: Vec
     oc.drawImage(layer, 0, 0);
   }
   return out;
-}
-
-/** Decode the quantized Stanford bunny written by `npm run assets:honey`. */
-export async function loadBunny(): Promise<{ mesh: Mesh; sdf: SDFData; aim: Vector3 }> {
-  const base = `${import.meta.env.BASE_URL}models/honey/`;
-  const [meshBytes, sdfBytes] = await Promise.all(
-    ['bunny.mesh.bin', 'bunny.sdf.bin'].map(async (file) => {
-      const response = await fetch(base + file);
-      if (!response.ok) throw new Error(`Could not load ${file}.`);
-      return response.arrayBuffer();
-    }),
-  );
-  const view = new DataView(meshBytes!);
-  if (view.getUint32(0, true) !== MESH_MAGIC) throw new Error('The bunny mesh is invalid.');
-  const vertices = view.getUint32(4, true),
-    indexCount = view.getUint32(8, true);
-  const min = [0, 1, 2].map((k) => view.getFloat32(12 + k * 4, true));
-  const max = [0, 1, 2].map((k) => view.getFloat32(24 + k * 4, true));
-  const quantized = new Uint16Array(meshBytes!, 36, vertices * 3);
-  const positions = new Float32Array(vertices * 3);
-  for (let i = 0; i < positions.length; i++)
-    positions[i] = min[i % 3]! + (quantized[i]! / 65535) * (max[i % 3]! - min[i % 3]!);
-  const geometry = new BufferGeometry();
-  geometry.setAttribute('position', new Float32BufferAttribute(positions, 3));
-  geometry.setIndex(
-    new BufferAttribute(new Uint16Array(meshBytes!, 36 + vertices * 6, indexCount), 1),
-  );
-  geometry.computeVertexNormals();
-  const mesh = new Mesh(
-    geometry,
-    new MeshStandardMaterial({ color: 0xf4f0ea, roughness: 0.32, metalness: 0 }),
-  );
-  mesh.rotation.y = BUNNY_YAW;
-  mesh.castShadow = mesh.receiveShadow = true;
-  // Aim the nozzle's circle at the head and upper back, below the ears.
-  const top = max[1]!;
-  const aim = new Vector3();
-  let n = 0;
-  for (let i = 0; i < positions.length; i += 3)
-    if (positions[i + 1]! > top * 0.5 && positions[i + 1]! < top * 0.78) {
-      aim.x += positions[i]!;
-      aim.z += positions[i + 2]!;
-      n++;
-    }
-  aim.divideScalar(Math.max(1, n)).applyAxisAngle(new Vector3(0, 1, 0), BUNNY_YAW);
-  return { mesh, sdf: decodeSdfBinary(sdfBytes!), aim };
 }
 
 export async function buildHoney(ctx: BuildContext, values: Values): Promise<Experiment> {
