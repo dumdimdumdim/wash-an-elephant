@@ -13,19 +13,17 @@ import {
   MeshStandardMaterial,
   Object3D,
   SkinnedMesh,
-  Plane,
   PlaneGeometry,
   Quaternion,
   Raycaster,
   RepeatWrapping,
   SphereGeometry,
   Vector2,
-  TorusGeometry,
   Vector3,
 } from 'three';
 import { MeshStandardNodeMaterial } from 'three/webgpu';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
-import { Fn, If, attribute, clamp, dFdx, dFdy, dot, float, instanceIndex, instancedArray, int, materialNormal, mix, mx_fractal_noise_float, normalLocal, fwidth, normalView, positionGeometry, positionLocal, positionView, smoothstep, texture, uniform, uv, vec3, vec4 } from 'three/tsl';
+import { Fn, attribute, clamp, dFdx, dFdy, dot, float, materialNormal, mix, mx_fractal_noise_float, normalLocal, fwidth, normalView, positionGeometry, positionLocal, positionView, smoothstep, texture, uv, vec3, vec4 } from 'three/tsl';
 import {
   FluidSystem,
   ParticleSystem,
@@ -34,19 +32,12 @@ import {
   SimLoop,
   ViscositySolver,
 } from '../../src/index.js';
-import { basin, material } from '../runtime/stage.js';
 import type { BuildContext, Experiment, Values } from '../types.js';
-import { liquidVisual } from './liquids.js';
-import { scaledSubsteps, tank } from './shared.js';
+import { tank } from './shared.js';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
 
-/** Height of the circling nozzle above the floor, and the speed of the stream leaving it. */
-const NOZZLE_HEIGHT = 0.75,
-  POUR_SPEED = 1.6;
-
-/** Thickness of a fresh mud layer in metres. */
 const MUD_THICKNESS = 0.010;
 /** Side of the baked ground-shadow square in metres, and its resolution. */
 const GROUND_SIZE = 3.0,
@@ -107,8 +98,7 @@ function bakeGroundShadow(points: ArrayLike<number>, groundY: number, light: Vec
 export async function buildHoney(ctx: BuildContext, values: Values): Promise<Experiment> {
   // A fixed ~34 L of honey, split into the requested number of particles.
   const count = ctx.particles;
-  const gameMode = new URLSearchParams(location.search).has('game');
-  const spacing = Math.cbrt((gameMode ? 0.009 : 0.0343) / count);
+  const spacing = Math.cbrt(0.009 / count);
   const radius = spacing / 2;
   // Every particle waits pinned in a sparse grid far below the floor until the
   // nozzle releases it.
@@ -126,11 +116,11 @@ export async function buildHoney(ctx: BuildContext, values: Values): Promise<Exp
   const viscosity = new ViscositySolver(fluid, {
     viscosity: values['viscosity']!,
     // Finer particles need more sweeps to diffuse across the same distance.
-    iterations: gameMode ? 3 : Math.round(16 * Math.cbrt(count / 10000)),
+    iterations: 3,
   });
 
   // Honey sticks to what it touches: high friction everywhere.
-  const walls = tank(particles, gameMode ? 2.1 : 0.8, gameMode ? 2.1 : 0.55, { muS: 0.08, muK: 0.04 });
+  const walls = tank(particles, 2.1, 2.1, { muS: 0.08, muK: 0.04 });
   const elephantData = await new GLTFLoader().loadAsync(`${import.meta.env.BASE_URL}elephant/elephant-simplified.glb`);
   const elephant = elephantData.scene;
   const originalBounds = new Box3().setFromObject(elephant);
@@ -288,7 +278,7 @@ export async function buildHoney(ctx: BuildContext, values: Values): Promise<Exp
   const mixer = new AnimationMixer(elephant);
   const idle = elephantData.animations.find((clip) => /idle/i.test(clip.name));
   if (idle) {
-    if (gameMode) idle.tracks = idle.tracks.filter(track => /head|trunk|ear/i.test(track.name));
+    idle.tracks = idle.tracks.filter(track => /head|trunk|ear/i.test(track.name));
     mixer.clipAction(idle).play();
   }
   const bunnyCollider = new PrimitiveSet(particles);
@@ -315,7 +305,7 @@ export async function buildHoney(ctx: BuildContext, values: Values): Promise<Exp
   const ground: Mesh[] = [];
   const groundTextures: CanvasTexture[] = [];
   const groundGeometry = new PlaneGeometry(1, 1);
-  if (gameMode) {
+  {
     elephant.updateMatrixWorld(true);
     bakeHitProxies();
     const world: number[] = [];
@@ -564,8 +554,7 @@ export async function buildHoney(ctx: BuildContext, values: Values): Promise<Exp
     }
   }
   window.addEventListener('elephant-mud-rain', mudRain);
-  const substeps = gameMode ? 2 : scaledSubsteps(3, ctx.particles),
-    iterations = gameMode ? 1 : 2;
+  const substeps = 2, iterations = 1;
   const loop = new SimLoop(particles, {
     substeps,
     iterations,
@@ -574,17 +563,6 @@ export async function buildHoney(ctx: BuildContext, values: Values): Promise<Exp
     materials: [fluid, viscosity],
   });
 
-  const nozzle = new Mesh(
-    new CylinderGeometry(0.03, 0.03, 0.14, 48, 1, true),
-    material(0xb2a896, 0.23, 0.8),
-  );
-  const lip = new Mesh(new TorusGeometry(0.03, 0.006, 12, 64), nozzle.material);
-  lip.rotation.x = Math.PI / 2;
-  lip.position.y = -0.07;
-  nozzle.add(lip);
-  nozzle.visible = false;
-  // The jet is a glossy tube that reflects the room environment, with a thin bright core inside it.
-  // Streaks scroll along it; its radius ripples and widens toward the impact.
   const streamCanvas = document.createElement('canvas');
   streamCanvas.width = 64; streamCanvas.height = 256;
   const streamContext = streamCanvas.getContext('2d')!;
@@ -626,83 +604,17 @@ export async function buildHoney(ctx: BuildContext, values: Values): Promise<Exp
     const position = mesh.geometry.getAttribute('position');
     return { position, rest: new Float32Array(position.array) };
   });
-  const streamStart = new Vector3(), streamEnd = new Vector3();
+  const streamStart = new Vector3();
   const jetDirectionAt = new Vector3(), jetOffset = new Vector3();
   const streamRight = new Vector3(), streamUp = new Vector3();
   const jetHistory: { time: number; origin: Vector3; direction: Vector3; distance: number; hit: {mesh: SkinnedMesh; point: Vector3} | undefined }[] = [];
   const jetSpeed = 6;
 
-  const visual = liquidVisual(ctx, fluid, {
-    bounds: gameMode ? new Box3(new Vector3(-1.8, 0.015, -1.8), new Vector3(1.8, 1.5, 1.8)) : new Box3(new Vector3(-0.83, -0.02, -0.58), new Vector3(0.83, 1.15, 0.58)),
-    ...(gameMode ? { voxelBudget: 900000 } : {}),
-    colliders: [walls, bunnyCollider],
-    motionStretch: 0.025,
-    ...(gameMode ? { dotColor: 0xa4d7df } : {}),
-    appearance: {
-      color: gameMode ? 0x6bb6cb : 0xd1efff,
-      attenuationDistance: gameMode ? 0.08 : 1.2,
-      scattering: gameMode ? 0.30 : 0.03,
-      ior: 1.33,
-      roughness: 0.12,
-    },
-  });
-
-
-
-  // Release whole layers of a square lattice clipped to the nozzle disc, one
-  // particle spacing apart, so new particles never overlap the stream.
-  const disc: number[] = [];
-  const reach = Math.floor(0.02 / spacing);
-  for (let i = -reach; i <= reach; i++)
-    for (let j = -reach; j <= reach; j++)
-      if ((i * i + j * j) * spacing * spacing <= 0.02 ** 2)
-        disc.push(i * spacing, 0, j * spacing, 0);
-  const discOffsets = instancedArray(new Float32Array(disc), 'vec4');
-  const perLayer = disc.length / 4;
-  const source = uniform(new Vector3());
-  const sweep = uniform(new Vector3());
-  const jetDirection = uniform(new Vector3(0, -1, 0));
-  const jetRight = uniform(new Vector3(1, 0, 0));
-  const jetUp = uniform(new Vector3(0, 0, 1));
-  const emitStart = uniform(0, 'float');
-  const emitLayers = uniform(0, 'float');
-  const newestDrop = uniform(0, 'float');
-  const speed = uniform(0.5, 'float');
-  const emit = Fn(() => {
-    const i: Any = instanceIndex;
-    const slot: Any = int(i).sub(emitStart.toInt()).toVar();
-    const layers: Any = emitLayers.toInt();
-    If(slot.greaterThanEqual(0).and(slot.lessThan(layers.mul(perLayer))), () => {
-      const layer: Any = slot.div(perLayer);
-      const offset: Any = discOffsets.element(slot.mod(perLayer)).xyz;
-      const drop: Any = newestDrop.add(layers.sub(1).sub(layer).toFloat().mul(spacing));
-      const position: Any = vec4(source.add(jetRight.mul(offset.x)).add(jetUp.mul(offset.z)).add(jetDirection.mul(drop)), 0);
-      particles.positions.element(i).assign(position);
-      particles.predictedPositions.element(i).assign(position);
-      particles.velocities.element(i).assign(vec4(jetDirection.mul(speed).add(sweep), 0));
-      particles.invMass.element(i).assign(1 / fluid.mass);
-      // Waiting particles have no neighbors, so their density is stale.
-      fluid.density.element(i).assign(fluid.restDensity);
-    });
-  })().compute(count);
-  const drain = Fn(() => {
-    const i: Any = instanceIndex;
-    const position: Any = particles.positions.element(i);
-    If(position.y.lessThan(0.025).and(position.y.greaterThan(-10)), () => {
-      particles.positions.element(i).assign(vec4(0, -30, 0, 0));
-      particles.predictedPositions.element(i).assign(vec4(0, -30, 0, 0));
-      particles.velocities.element(i).assign(vec4(0));
-      particles.invMass.element(i).assign(0);
-    });
-  })().compute(count);
-  let released = 0,
-    travelled = 0;
   let pouring = false;
   let paintElapsed = 0;
   let activePointer: number | undefined;
   const pointer = new Vector2();
   const raycaster = new Raycaster();
-  const targetPlane = new Plane(new Vector3(0, 1, 0), -0.65);
   const target = new Vector3(0, 0.65, 0);
   let aimHit: { mesh: SkinnedMesh; point: Vector3 } | undefined;
   let paintHit: typeof aimHit;
@@ -711,37 +623,29 @@ export async function buildHoney(ctx: BuildContext, values: Values): Promise<Exp
     const rect = ctx.renderer.domElement.getBoundingClientRect();
     pointer.set((event.clientX - rect.left) / rect.width * 2 - 1, 1 - (event.clientY - rect.top) / rect.height * 2);
     raycaster.setFromCamera(pointer, ctx.camera);
-    const hit = gameMode ? raycaster.intersectObjects(hitProxies, false)[0] : undefined;
+    const hit = raycaster.intersectObjects(hitProxies, false)[0];
     aimHit = hit ? { mesh: hit.object.userData.skin as SkinnedMesh, point: hit.point.clone() } : undefined;
     if (hit) target.copy(hit.point);
-    else if (gameMode) raycaster.ray.at(1.7, target);
-    else {
-      raycaster.ray.intersectPlane(targetPlane, target);
-      target.x = Math.max(-0.65, Math.min(0.65, target.x));
-      target.z = Math.max(-0.4, Math.min(0.4, target.z));
-    }
+    else raycaster.ray.at(1.7, target);
   };
   const onPointerDown = (event: PointerEvent) => {
     if (event.button !== 0) return;
-    if (gameMode) bakeHitProxies();
+    bakeHitProxies();
     pouring = true;
     activePointer = event.pointerId;
-    nozzle.visible = !gameMode && tool === 'wash';
-    streamMesh.visible = gameMode && tool === 'wash';
+    streamMesh.visible = tool === 'wash';
     onPointerMove(event);
-    streamEnd.copy(aimHit?.point ?? target);
     jetHistory.length = 0;
     paintHit = undefined;
   };
   const onPointerUp = (event: PointerEvent) => {
     if (event.pointerId === activePointer) {
       pouring = false;
-      nozzle.visible = false;
       streamMesh.visible = false;
       activePointer = undefined;
     }
   };
-  const stopPouring = () => { pouring = false; nozzle.visible = false; streamMesh.visible = false; activePointer = undefined; };
+  const stopPouring = () => { pouring = false; streamMesh.visible = false; activePointer = undefined; };
   ctx.renderer.domElement.addEventListener('pointerdown', onPointerDown);
   window.addEventListener('pointermove', onPointerMove);
   window.addEventListener('pointerup', onPointerUp);
@@ -751,21 +655,21 @@ export async function buildHoney(ctx: BuildContext, values: Values): Promise<Exp
   return {
     particles,
     loop,
-    objects: gameMode ? [...ground, bunny.mesh, streamMesh, mudBits] : [basin(1.6, 1.1), bunny.mesh, nozzle, visual.surface.mesh, visual.dots],
+    objects: [...ground, bunny.mesh, streamMesh, mudBits],
     particleCount: count,
     substeps,
     iterations,
     async update(dt, time) {
 
       if (!pouring) {
-        if (!mud.active) mixer.update(gameMode ? dt * 0.6 : dt);
+        if (!mud.active) mixer.update(dt * 0.6);
         if (jaw && jawRest) jaw.quaternion.copy(jawRest);
         elephant.updateMatrixWorld(true);
         updateMud(dt);
         return;
       }
       updateMud(dt);
-      if (gameMode && tool === 'wash') {
+      if (tool === 'wash') {
         const cameraForward = new Vector3();
         ctx.camera.getWorldDirection(cameraForward);
         const cameraRight = new Vector3().setFromMatrixColumn(ctx.camera.matrixWorld, 0);
@@ -817,49 +721,7 @@ export async function buildHoney(ctx: BuildContext, values: Values): Promise<Exp
         paintSkin(paintHit.mesh, paintHit.point, Math.min(paintElapsed, 0.08));
         paintElapsed = 0;
       } else if (!paintHit) paintElapsed = 0;
-      if (gameMode || tool === 'mud') return;
-      const x = target.x;
-      const z = target.z;
-      // Release 11 cm up inside the 14 cm nozzle so the start of the flow is hidden.
-      if (gameMode) {
-        const forward = new Vector3();
-        ctx.camera.getWorldDirection(forward);
-        const right = new Vector3().setFromMatrixColumn(ctx.camera.matrixWorld, 0);
-        const up = new Vector3().setFromMatrixColumn(ctx.camera.matrixWorld, 1);
-        source.value.copy(ctx.camera.position).addScaledVector(forward, 0.48).addScaledVector(right, 0.22).addScaledVector(up, -0.20);
-        const distance = source.value.distanceTo(target);
-        const flightTime = distance / 6;
-        jetDirection.value.copy(target).sub(source.value);
-        jetDirection.value.y += 0.5 * values['gravity']! * flightTime * flightTime;
-        jetDirection.value.normalize();
-        jetRight.value.crossVectors(jetDirection.value, up).normalize();
-        jetUp.value.crossVectors(jetRight.value, jetDirection.value).normalize();
-      } else {
-        source.value.set(x, NOZZLE_HEIGHT + 0.11, z);
-        jetDirection.value.set(0, -1, 0);
-        jetRight.value.set(1, 0, 0);
-        jetUp.value.set(0, 0, 1);
-      }
-      sweep.value.set(0, 0, 0);
-      nozzle.position.set(x, NOZZLE_HEIGHT + 0.07, z);
-      speed.value = gameMode ? 6 : POUR_SPEED;
-      travelled += speed.value * dt;
-      if (released + perLayer > count) released = 0;
-      const layers = Math.min(
-        Math.floor(travelled / spacing),
-        Math.floor((count - released) / perLayer),
-      );
-      travelled -= Math.floor(travelled / spacing) * spacing;
-      if (layers <= 0) return;
-      emitStart.value = released;
-      emitLayers.value = layers;
-      newestDrop.value = travelled;
-      released += layers * perLayer;
-      await ctx.renderer.computeAsync(emit);
     },
-    prepareRender: () => visual.update(),
-    setReflections: (enabled) => (visual.surface.reflections = enabled),
-    setParticleView: (enabled) => visual.setParticleView(enabled),
     setParameter(key, value) {
       values[key] = value;
       if (key === 'gravity') loop.gravity.y = -value;
@@ -890,7 +752,6 @@ export async function buildHoney(ctx: BuildContext, values: Values): Promise<Exp
       streamCore.geometry.dispose();
       streamCore.material.dispose();
       streamTexture.dispose();
-      visual.surface.dispose();
       bunnyCollider.dispose();
       particles.dispose();
       loop.dispose();

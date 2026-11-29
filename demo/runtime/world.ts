@@ -2,7 +2,6 @@ import {
   ACESFilmicToneMapping,
   Color,
   DirectionalLight,
-  Fog,
   HemisphereLight,
   MOUSE,
   PerspectiveCamera,
@@ -26,7 +25,7 @@ import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import { FrameStepper, createParticleRenderer } from '../../src/index.js';
 import type { Experiment, Preset, Values } from '../types.js';
-import { backdrop, disposeObjects, floor } from './stage.js';
+import { disposeObjects } from './stage.js';
 
 export interface Diagnostics {
   fps: number;
@@ -95,13 +94,11 @@ export class World {
       antialias: true,
       alpha: false,
     });
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, new URLSearchParams(location.search).has('game') ? 1 : 1.5));
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1));
     this.renderer.toneMapping = ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 0.9;
     this.renderer.shadowMap.enabled = true;
-    const game = new URLSearchParams(location.search).has('game');
-    this.scene.background = game ? new Color(0x303234) : backdrop;
-    if (!game) this.scene.fog = new Fog(backdrop, 4, 10);
+    this.scene.background = new Color(0x303234);
     const room = new RoomEnvironment();
     const pmrem = new PMREMGenerator(this.renderer);
     const environment = pmrem.fromScene(room, 0.04);
@@ -125,7 +122,6 @@ export class World {
     const rim = new DirectionalLight(0xa4c4ff, 1.5);
     rim.position.set(-2, 2.5, -2);
     this.scene.add(key, rim);
-    if (!game) this.scene.add(floor());
     this.camera.position.fromArray(this.preset.camera);
     this.controls = new OrbitControls(this.camera, this.canvas);
     if (this.preset.id === 'viscous-pour') {
@@ -270,7 +266,6 @@ export class World {
     const size = this.renderer.getSize(new Vector2());
     if (size.x !== this.width || size.y !== this.height) this.resize(this.width, this.height);
     this.controls.update();
-    if (!new URLSearchParams(location.search).has('game')) await this.experiment.prepareRender?.();
     if (this.interaction) {
       const uv = this.interaction;
       this.interaction = undefined;
@@ -289,8 +284,6 @@ export class World {
         }, 'image/png'),
       );
     }
-    const backend = this.renderer.backend as unknown as { device?: GPUDevice };
-    if (!new URLSearchParams(location.search).has('game')) await backend.device?.queue.onSubmittedWorkDone();
   }
 
   start(): void {
@@ -304,20 +297,12 @@ export class World {
 
   private async frame(now: number): Promise<void> {
     if (this.stopped) return;
-    let limited = false;
+    const limited = false;
     if (document.hidden || !this.playing) this.stepper.reset();
-    else if (new URLSearchParams(location.search).has('game')) {
-      // Render the jet once per display frame, independently of the fixed physics step.
+    else {
       const dt = this.lastFrame ? Math.min((now - this.lastFrame) / 1000, 0.05) : 1 / 60;
       await this.experiment.update?.(dt, this.time);
       this.time += dt;
-    } else {
-      const result = await this.stepper.pump(now, async (dt) => {
-        await this.experiment.update?.(dt, this.time);
-        if (!new URLSearchParams(location.search).has('game')) await this.experiment.loop.step(dt);
-        this.time += dt;
-      });
-      limited = result.truncated;
     }
     if (!document.hidden) await this.render();
     if (this.lastFrame > 0)
