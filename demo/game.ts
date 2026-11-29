@@ -6,6 +6,8 @@ const gamePreset = { ...preset, camera: [1.65, 0.9, 0.05] as const, target: [0, 
 const error = document.querySelector<HTMLElement>('#error')!;
 const addMud = document.querySelector<HTMLButtonElement>('#add-mud')!;
 const start = document.querySelector<HTMLButtonElement>('#start')!;
+const loading = document.querySelector<HTMLElement>('#loading')!;
+const loadError = document.querySelector<HTMLElement>('#load-error')!;
 const infoDialog = document.querySelector<HTMLDialogElement>('#info-dialog')!;
 const world = new World(gamePreset, () => {}, () => {}, (reason) => {
   error.textContent = `Could not start the water: ${String(reason)}`;
@@ -18,10 +20,12 @@ try {
   world.start();
   addMud.disabled = false;
   start.disabled = false;
-  start.textContent = 'Start washing';
+  loading.hidden = true;
 } catch (reason) {
   error.textContent = `Could not start the water. A browser with WebGPU is required: ${String(reason)}`;
-  start.textContent = 'WebGPU is required';
+  loading.hidden = true;
+  loadError.hidden = false;
+  loadError.textContent = 'Could not load the game. A browser with WebGPU is required.';
 }
 start.addEventListener('click', () => document.querySelector('#intro')!.classList.add('hidden'));
 document.querySelector('#info')!.addEventListener('click', () => infoDialog.showModal());
