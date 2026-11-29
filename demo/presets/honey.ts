@@ -661,12 +661,12 @@ export async function buildHoney(ctx: BuildContext, values: Values): Promise<Exp
   streamTexture.repeat.set(1, 7);
   const streamMesh = new Mesh(
     new CylinderGeometry(0.0085, 0.0036, 1, 24, 24, true),
-    new MeshStandardMaterial({ map: streamTexture, color: 0xcfeaf0, emissive: 0x2c5a66, emissiveIntensity: 0.45, roughness: 0.16, metalness: 0, transparent: true, opacity: 0.7, depthWrite: false }),
+    new MeshStandardMaterial({ map: streamTexture, color: 0xcfeaf0, emissive: 0x2c5a66, emissiveIntensity: 0.45, roughness: 0.16, metalness: 0, transparent: true, opacity: 0.92, depthWrite: false }),
   );
   streamMesh.visible = false;
   const streamCore = new Mesh(
     new CylinderGeometry(0.0032, 0.0015, 1, 8, 24, true),
-    new MeshBasicMaterial({ color: 0xf4fcff, transparent: true, opacity: 0.3, blending: AdditiveBlending, depthWrite: false }),
+    new MeshBasicMaterial({ color: 0xf4fcff, transparent: true, opacity: 0.62, blending: AdditiveBlending, depthWrite: false }),
   );
   streamCore.frustumCulled = false;
   // Draw the water after the transparent ground planes, or the baked shadow lands on top of it.
